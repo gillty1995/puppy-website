@@ -4,7 +4,7 @@ import { useState } from "react";
 import type { Puppy } from "@/utils/PuppyData";
 
 interface PuppyReserveButtonProps {
-  puppy: Puppy;
+  puppy: Pick<Puppy, "id" | "status" | "depositAmount">;
 }
 
 export default function PuppyReserveButton({

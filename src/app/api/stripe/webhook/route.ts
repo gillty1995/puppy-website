@@ -1,8 +1,9 @@
 import { headers } from "next/headers";
 import { NextResponse } from "next/server";
 import Stripe from "stripe";
-import { readPuppies, writePuppies } from "@/data/puppies";
+import { applyPaidDeposit, applyPaidInvoice, finishCheckoutAttempt } from "@/lib/puppyPayments";
 import { getStripe } from "@/lib/stripe";
+import { deliverPaymentNotification, type PaymentNotification } from "@/data/puppies";
 import {
   findWaitlistByPaymentIntentId,
   markWaitlistPaid,
@@ -19,7 +20,7 @@ async function notifyAdmin(subject: string, lines: string[], replyTo?: string) {
   const adminEmail = getAdminEmail();
   if (!adminEmail) return;
 
-  await sendEmail({
+  return await sendEmail({
     to: adminEmail,
     subject,
     text: lines.join("\n"),
@@ -53,13 +54,10 @@ export async function POST(request: Request) {
     );
   }
 
-  const puppies = await readPuppies();
-
-  if (event.type === "checkout.session.completed") {
+  if (event.type === "checkout.session.completed" || event.type === "checkout.session.async_payment_succeeded") {
     const session = event.data.object as Stripe.Checkout.Session;
     const paymentType = session.metadata?.paymentType;
-    const puppyId = session.metadata?.puppyId;
-    if (paymentType === "waitlist_deposit") {
+    if (paymentType === "waitlist_deposit" && event.type === "checkout.session.completed") {
       const waitlistId = session.metadata?.waitlistId;
       const paidAt = new Date().toISOString();
       const entry = await markWaitlistPaid({
@@ -96,86 +94,47 @@ export async function POST(request: Request) {
       }
     }
 
-    const index = puppies.findIndex((puppy) => puppy.id === puppyId);
-
-    if (index >= 0) {
-      const puppy = puppies[index];
-      puppies[index] = {
-        ...puppy,
-        status: "reserved",
-        payment: {
-          ...puppy.payment,
-          depositPaidAmount:
-            typeof session.amount_total === "number"
-              ? session.amount_total / 100
-              : puppy.depositAmount,
-          depositPaidAt: new Date().toISOString(),
-          depositSessionId: session.id,
-          reservedByEmail:
-            session.customer_details?.email || puppy.payment?.reservedByEmail,
-          reservedByName:
-            session.customer_details?.name || puppy.payment?.reservedByName,
-          stripeCustomerId:
-            typeof session.customer === "string"
-              ? session.customer
-              : puppy.payment?.stripeCustomerId,
-        },
+    if (paymentType === "deposit" && session.payment_status === "paid") {
+      const result = await applyPaidDeposit(session);
+      const notify = async (notification: Pick<PaymentNotification, "kind" | "puppyName">) => {
+        const conflict = notification.kind === "deposit_conflict";
+        const sent = await notifyAdmin(
+          conflict ? "Puppy deposit requires reconciliation" : `Puppy deposit received for ${notification.puppyName}`,
+          [
+            conflict ? "A paid deposit could not be assigned without overwriting a reservation. Review it in Stripe." : "A puppy deposit payment has completed.",
+            `Puppy ID: ${session.metadata?.puppyId}`,
+            `Email: ${session.customer_details?.email || "n/a"}`,
+            `Name: ${session.customer_details?.name || "n/a"}`,
+            `Deposit: $${((session.amount_total ?? 0) / 100).toLocaleString()}`,
+            `Session ID: ${session.id}`,
+          ], session.customer_details?.email || undefined
+        );
+        if (!sent || sent.skipped) throw new Error("Payment notification email is not configured.");
       };
-      await writePuppies(puppies);
-
-      await notifyAdmin(
-        `Puppy deposit received for ${puppy.name}`,
-        [
-          `A puppy deposit payment has completed.`,
-          ``,
-          `Puppy: ${puppy.name}`,
-          `Email: ${session.customer_details?.email || "n/a"}`,
-          `Name: ${session.customer_details?.name || "n/a"}`,
-          `Deposit: $${(typeof session.amount_total === "number"
-            ? session.amount_total / 100
-            : puppy.depositAmount
-          ).toLocaleString()}`,
-          `Session ID: ${session.id}`,
-          `Puppy ID: ${puppy.id}`,
-        ],
-        session.customer_details?.email || undefined
-      );
+      if (result?.conflict && !result.puppy) await notify({ kind: "deposit_conflict", puppyName: "Unknown puppy" });
+      else await deliverPaymentNotification(`deposit:${session.id}`, notify);
     }
   }
 
   if (event.type === "invoice.paid") {
     const invoice = event.data.object as Stripe.Invoice;
-    const puppyId = invoice.metadata?.puppyId;
-    const index = puppies.findIndex((puppy) => puppy.id === puppyId);
-
-    if (index >= 0) {
-      const puppy = puppies[index];
-      puppies[index] = {
-        ...puppy,
-        status: "adopted",
-        payment: {
-          ...puppy.payment,
-          finalInvoiceId: invoice.id,
-          finalInvoiceUrl: invoice.hosted_invoice_url ?? puppy.payment?.finalInvoiceUrl,
-          finalInvoiceStatus: invoice.status ?? puppy.payment?.finalInvoiceStatus,
-          finalPaidAt: new Date().toISOString(),
-        },
+    const result = await applyPaidInvoice(invoice);
+    if (invoice.metadata?.paymentType === "remaining_balance" && invoice.status === "paid") {
+      const notify = async (notification: Pick<PaymentNotification, "kind" | "puppyName">) => {
+        const conflict = notification.kind === "invoice_conflict";
+        const sent = await notifyAdmin(
+          conflict ? "Puppy invoice requires reconciliation" : `Puppy balance invoice paid for ${notification.puppyName}`,
+          [
+            conflict ? "An invoice was paid but does not match the locally recorded invoice. Review it in Stripe." : "The remaining balance invoice has been paid.",
+            `Invoice ID: ${invoice.id}`,
+            `Puppy ID: ${invoice.metadata?.puppyId}`,
+            `Amount paid: $${(invoice.amount_paid / 100).toLocaleString()}`,
+          ], invoice.customer_email || undefined
+        );
+        if (!sent || sent.skipped) throw new Error("Payment notification email is not configured.");
       };
-      await writePuppies(puppies);
-
-      await notifyAdmin(
-        `Puppy balance invoice paid for ${puppy.name}`,
-        [
-          `The remaining balance invoice has been paid.`,
-          ``,
-          `Puppy: ${puppy.name}`,
-          `Invoice ID: ${invoice.id}`,
-          `Customer email: ${invoice.customer_email || puppy.payment?.reservedByEmail || "n/a"}`,
-          `Amount paid: $${typeof invoice.amount_paid === "number" ? (invoice.amount_paid / 100).toLocaleString() : "n/a"}`,
-          `Puppy ID: ${puppy.id}`,
-        ],
-        invoice.customer_email || puppy.payment?.reservedByEmail || undefined
-      );
+      if (result?.conflict && !result.puppy) await notify({ kind: "invoice_conflict", puppyName: "Unknown puppy" });
+      else await deliverPaymentNotification(`${result?.conflict ? "invoice-conflict" : "invoice"}:${invoice.id}`, notify);
     }
   }
 
@@ -231,13 +190,18 @@ export async function POST(request: Request) {
     }
   }
 
-  if (event.type === "checkout.session.expired") {
+  if (event.type === "checkout.session.expired" || event.type === "checkout.session.async_payment_failed") {
     const session = event.data.object as Stripe.Checkout.Session;
+    // Delayed-payment recovery is specific to puppy reservations.
+    if (event.type === "checkout.session.async_payment_failed" && session.metadata?.paymentType !== "deposit") {
+      return NextResponse.json({ received: true });
+    }
+    await finishCheckoutAttempt(session);
     const paymentType = session.metadata?.paymentType || "checkout";
     await notifyAdmin(
-      `Stripe checkout expired (${paymentType})`,
+      `Stripe checkout ${event.type === "checkout.session.expired" ? "expired" : "failed"} (${paymentType})`,
       [
-        `A checkout session expired without completing payment.`,
+        `A checkout session ended without completing payment.`,
         ``,
         `Session ID: ${session.id}`,
         `Customer email: ${session.customer_details?.email || session.customer_email || "n/a"}`,

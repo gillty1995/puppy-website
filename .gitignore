@@ -86,3 +86,7 @@ npm-debug.log*
 
 next.config.js
 next.config.cjs
+
+# Interrupted atomic runtime-data writes and unpublished local review snapshot
+/src/data/*.json.*.tmp
+/src/data/pendingReviews.local.json

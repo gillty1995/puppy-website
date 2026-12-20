@@ -20,7 +20,51 @@ export interface PuppyPaymentState {
   finalInvoiceUrl?: string;
   finalInvoiceStatus?: string;
   finalPaidAt?: string;
+  finalInvoiceAmountCents?: number;
 }
+
+export interface DepositTransfer {
+  id: string;
+  sourceId: string;
+  destinationId: string;
+  sessionId: string;
+  amount: number;
+  transferredAt: string;
+  adminId: string;
+}
+
+export interface CheckoutAttempt {
+  id: string;
+  createdAt: string;
+  sessionId?: string;
+}
+
+export interface InvoiceOperation {
+  id: string;
+  createdAt: string;
+  email: string;
+  name: string;
+  puppyName: string;
+  amountCents: number;
+  customerId?: string;
+  invoiceId?: string;
+  itemId?: string;
+}
+
+export interface PaymentConflict {
+  sessionId: string;
+  amount: number;
+  recordedAt: string;
+}
+
+export interface PaymentNotification {
+  key: string;
+  kind: "deposit" | "invoice" | "deposit_conflict" | "invoice_conflict";
+  puppyName: string;
+  deliveredAt?: string;
+}
+
+export class PuppyConflictError extends Error {}
 
 export interface PuppyRecord {
   id: string;
@@ -37,6 +81,13 @@ export interface PuppyRecord {
   skills?: string;
   payment?: PuppyPaymentState;
   archivedAt?: string;
+  revision?: number;
+  depositTransfers?: DepositTransfer[];
+  processedDepositSessionIds?: string[];
+  checkoutAttempts?: CheckoutAttempt[];
+  invoiceOperation?: InvoiceOperation;
+  paymentConflicts?: PaymentConflict[];
+  paymentNotifications?: PaymentNotification[];
 }
 
 const filePath = path.join(process.cwd(), "src", "data", "puppies.json");
@@ -87,6 +138,13 @@ function normalizePuppy(puppy: Partial<PuppyRecord>, fallbackLitterId?: string):
             ...puppy.payment,
           }
         : undefined,
+    revision: puppy.revision ?? 0,
+    depositTransfers: puppy.depositTransfers,
+    processedDepositSessionIds: puppy.processedDepositSessionIds,
+    checkoutAttempts: puppy.checkoutAttempts,
+    invoiceOperation: puppy.invoiceOperation,
+    paymentConflicts: puppy.paymentConflicts,
+    paymentNotifications: puppy.paymentNotifications,
     archivedAt:
       typeof puppy.archivedAt === "string" && puppy.archivedAt
         ? puppy.archivedAt
@@ -110,38 +168,135 @@ function createDefaultLitter(): PuppyRecord[] {
   );
 }
 
+// Next.js can load route handlers in separate bundles. Share the queue across
+// those bundles in the single application process used by the PM2 deployment.
+const mutationState = globalThis as typeof globalThis & {
+  textilePomsPuppyMutation?: Promise<void>;
+};
+
+async function loadPuppies(): Promise<PuppyRecord[]> {
+  const raw = await fs.readFile(filePath, "utf-8");
+  const parsed = JSON.parse(raw);
+  if (!Array.isArray(parsed)) throw new Error("Invalid puppy data file.");
+  return dedupePuppiesById(parsed.map((entry) => normalizePuppy(entry)));
+}
+
+async function writeAtomic(puppies: PuppyRecord[]): Promise<void> {
+  const temp = `${filePath}.${randomUUID()}.tmp`;
+  try {
+    await fs.writeFile(temp, JSON.stringify(puppies.map((puppy) => normalizePuppy(puppy)), null, 2), { mode: 0o600 });
+    await fs.rename(temp, filePath);
+  } finally {
+    await fs.rm(temp, { force: true });
+  }
+}
+
+export async function mutatePuppies<T>(
+  operation: (puppies: PuppyRecord[], save: () => Promise<void>) => Promise<T>
+): Promise<T> {
+  const previous = mutationState.textilePomsPuppyMutation ?? Promise.resolve();
+  let release!: () => void;
+  mutationState.textilePomsPuppyMutation = new Promise<void>((resolve) => { release = resolve; });
+  await previous;
+  try {
+    let puppies: PuppyRecord[];
+    try {
+      puppies = await loadPuppies();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      puppies = createDefaultLitter();
+      await writeAtomic(puppies);
+    }
+    let snapshots = new Map(puppies.map((puppy) => [puppy.id, JSON.stringify(normalizePuppy(puppy))]));
+    const save = async () => {
+      for (const puppy of puppies) {
+        if (snapshots.get(puppy.id) !== JSON.stringify(normalizePuppy(puppy))) {
+          puppy.revision = (puppy.revision ?? 0) + 1;
+        }
+      }
+      await writeAtomic(puppies);
+      snapshots = new Map(puppies.map((puppy) => [puppy.id, JSON.stringify(normalizePuppy(puppy))]));
+    };
+    return await operation(puppies, save);
+  } finally {
+    release();
+  }
+}
+
 export async function readAllPuppies(): Promise<PuppyRecord[]> {
   try {
-    const raw = await fs.readFile(filePath, "utf-8");
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      return dedupePuppiesById(parsed.map((entry) => normalizePuppy(entry)));
-    }
-    return [];
-  } catch (err) {
-    const e = err as NodeJS.ErrnoException;
-    if (e.code === "ENOENT") {
-      const seeded = createDefaultLitter();
-      await fs.writeFile(filePath, JSON.stringify(seeded, null, 2));
-      return seeded;
-    }
-    throw err;
+    return await loadPuppies();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return mutatePuppies(async (puppies) => puppies);
   }
 }
 
 export async function readPuppies(): Promise<PuppyRecord[]> {
-  const puppies = await readAllPuppies();
-  return puppies.filter((puppy) => !puppy.archivedAt);
+  return (await readAllPuppies()).filter((puppy) => !puppy.archivedAt);
 }
 
 export async function readArchivedPuppies(): Promise<PuppyRecord[]> {
-  const puppies = await readAllPuppies();
-  return puppies.filter((puppy) => Boolean(puppy.archivedAt));
+  return (await readAllPuppies()).filter((puppy) => Boolean(puppy.archivedAt));
 }
 
-export async function writePuppies(puppies: PuppyRecord[]): Promise<void> {
-  const sanitized = dedupePuppiesById(puppies.map((puppy) => normalizePuppy(puppy)));
-  await fs.writeFile(filePath, JSON.stringify(sanitized, null, 2));
+export function requireRevision(puppy: PuppyRecord, expected: unknown) {
+  if (expected !== (puppy.revision ?? 0)) {
+    throw new PuppyConflictError("This puppy changed. Refresh the CRM and try again.");
+  }
+}
+
+export function rememberDeposit(puppy: PuppyRecord, sessionId: string) {
+  puppy.processedDepositSessionIds = [...new Set([...(puppy.processedDepositSessionIds ?? []), sessionId])];
+}
+
+export function depositAlreadyProcessed(puppies: PuppyRecord[], sessionId: string) {
+  return puppies.some((puppy) => puppy.payment?.depositSessionId === sessionId ||
+    puppy.processedDepositSessionIds?.includes(sessionId) ||
+    puppy.depositTransfers?.some((transfer) => transfer.sessionId === sessionId));
+}
+
+export function queuePaymentNotification(puppy: PuppyRecord, key: string, kind: PaymentNotification["kind"]) {
+  if (puppy.paymentNotifications?.some((notification) => notification.key === key)) return;
+  puppy.paymentNotifications = [...(puppy.paymentNotifications ?? []), { key, kind, puppyName: puppy.name }];
+}
+
+const notificationState = globalThis as typeof globalThis & { textilePomsPaymentDeliveries?: Map<string, Promise<boolean>> };
+
+export async function deliverPaymentNotification(key: string, send: (notification: PaymentNotification) => Promise<void>) {
+  const deliveries = notificationState.textilePomsPaymentDeliveries ??= new Map();
+  const existing = deliveries.get(key);
+  if (existing) return existing;
+  const delivery = (async () => {
+    const notification = (await readAllPuppies()).flatMap(puppy => puppy.paymentNotifications ?? []).find(entry => entry.key === key);
+    if (!notification || notification.deliveredAt) return false;
+    await send(notification);
+    await mutatePuppies(async (puppies, save) => {
+      const pending = puppies.flatMap(puppy => puppy.paymentNotifications ?? []).find(entry => entry.key === key);
+      if (pending && !pending.deliveredAt) {
+        pending.deliveredAt = new Date().toISOString();
+        await save();
+      }
+    });
+    return true;
+  })();
+  deliveries.set(key, delivery);
+  try {
+    return await delivery;
+  } finally {
+    deliveries.delete(key);
+  }
+}
+
+export function hasReservationPayment(puppy: PuppyRecord) {
+  const payment = puppy.payment;
+  return Boolean(payment?.depositSessionId || payment?.depositPaidAmount || payment?.stripeCustomerId ||
+    payment?.finalInvoiceId || payment?.finalInvoiceStatus || payment?.finalPaidAt || payment?.finalInvoiceUrl ||
+    puppy.invoiceOperation || puppy.paymentConflicts?.length);
+}
+
+export function publicPuppyStatus(puppy: PuppyRecord): PuppyStatus {
+  return puppy.status === "available" && hasReservationPayment(puppy) ? "reserved" : puppy.status;
 }
 
 export async function readPuppyById(id: string): Promise<PuppyRecord | undefined> {
@@ -172,102 +327,89 @@ export interface PuppyDraft {
 }
 
 export async function createPuppy(puppy: PuppyDraft): Promise<PuppyRecord> {
-  const puppies = await readAllPuppies();
-  const created = normalizePuppy(
-    {
-      ...puppy,
-      id: createPuppyId(puppy.name),
-      archivedAt: undefined,
-    },
-    puppy.litterId || createLitterId()
-  );
-
-  puppies.push(created);
-  await writePuppies(puppies);
-  return created;
+  return mutatePuppies(async (puppies, save) => {
+    const created = normalizePuppy({ ...puppy, id: createPuppyId(puppy.name) }, puppy.litterId || createLitterId());
+    puppies.push(created);
+    await save();
+    return created;
+  });
 }
 
 export async function updatePuppy(
   id: string,
-  updates: Partial<PuppyDraft> & { resetPayment?: boolean }
+  updates: Partial<PuppyDraft> & { resetPayment?: boolean },
+  expectedRevision: number,
+  verifyTransferredReset?: (puppy: PuppyRecord) => Promise<void>
 ): Promise<PuppyRecord | undefined> {
-  const puppies = await readAllPuppies();
-  const index = puppies.findIndex((puppy) => puppy.id === id);
-  if (index === -1) return undefined;
-
-  const current = puppies[index];
-  const resetPayment = Boolean(updates.resetPayment);
-  const nextPayment = resetPayment
-    ? {
-        reservedByEmail: updates.payment?.reservedByEmail || "",
-        reservedByName: updates.payment?.reservedByName || "",
+  return mutatePuppies(async (puppies, save) => {
+    const index = puppies.findIndex((puppy) => puppy.id === id && !puppy.archivedAt);
+    if (index === -1) return undefined;
+    const current = puppies[index];
+    requireRevision(current, expectedRevision);
+    if (current.invoiceOperation) throw new PuppyConflictError("Resolve the pending invoice before editing this puppy.");
+    if (updates.resetPayment && current.payment?.depositSessionId && current.depositTransfers?.some(entry => entry.sessionId === current.payment?.depositSessionId)) {
+      if (current.payment.finalInvoiceId || current.payment.finalInvoiceStatus || !verifyTransferredReset) {
+        throw new PuppyConflictError("A transferred paid deposit must be reconciled in Stripe before resetting it. Transfer it to another puppy if appropriate.");
       }
-    : {
-        ...current.payment,
-        ...(updates.payment || {}),
-      };
-
-  puppies[index] = normalizePuppy(
-    {
-      ...current,
-      ...updates,
-      payment: nextPayment,
-    },
-    current.litterId
-  );
-
-  await writePuppies(puppies);
-  return puppies[index];
+      await verifyTransferredReset(current);
+    }
+    if (updates.resetPayment && current.payment?.depositSessionId) {
+      rememberDeposit(current, current.payment.depositSessionId);
+    }
+    if (!updates.resetPayment && updates.status === "available" && current.payment?.depositSessionId) {
+      throw new PuppyConflictError("A paid deposit must be resolved before making this puppy available.");
+    }
+    const payment = updates.resetPayment
+      ? { reservedByEmail: updates.payment?.reservedByEmail || "", reservedByName: updates.payment?.reservedByName || "" }
+      : { ...current.payment, ...updates.payment };
+    puppies[index] = normalizePuppy({ ...current, ...updates, payment }, current.litterId);
+    await save();
+    return puppies[index];
+  });
 }
 
-export async function archivePuppy(id: string): Promise<PuppyRecord | undefined> {
-  const puppies = await readAllPuppies();
-  const index = puppies.findIndex((puppy) => puppy.id === id);
-  if (index === -1) return undefined;
-
-  puppies[index] = normalizePuppy(
-    {
-      ...puppies[index],
-      archivedAt: new Date().toISOString(),
-    },
-    puppies[index].litterId
-  );
-
-  await writePuppies(puppies);
-  return puppies[index];
+export async function archivePuppy(id: string, expectedRevision: number): Promise<PuppyRecord | undefined> {
+  return mutatePuppies(async (puppies, save) => {
+    const puppy = puppies.find((entry) => entry.id === id && !entry.archivedAt);
+    if (!puppy) return undefined;
+    requireRevision(puppy, expectedRevision);
+    if (puppy.invoiceOperation) throw new PuppyConflictError("Resolve the pending invoice before archiving this puppy.");
+    puppy.archivedAt = new Date().toISOString();
+    await save();
+    return puppy;
+  });
 }
 
-export async function deletePuppyRecord(id: string): Promise<boolean> {
-  const puppies = await readAllPuppies();
-  const next = puppies.filter((puppy) => puppy.id !== id);
-  if (next.length === puppies.length) {
-    return false;
-  }
-
-  await writePuppies(next);
-  return true;
+export async function deletePuppyRecord(id: string, expectedRevision: number): Promise<boolean> {
+  return mutatePuppies(async (puppies, save) => {
+    const index = puppies.findIndex((puppy) => puppy.id === id && puppy.archivedAt);
+    if (index < 0) return false;
+    const puppy = puppies[index];
+    requireRevision(puppy, expectedRevision);
+    if (puppy.invoiceOperation || puppy.depositTransfers?.length || puppy.paymentConflicts?.length || puppy.checkoutAttempts?.length || puppy.paymentNotifications?.some(entry => !entry.deliveredAt)) {
+      throw new PuppyConflictError("This record has payment history that must be preserved.");
+    }
+    puppies.splice(index, 1);
+    await save();
+    return true;
+  });
 }
 
-export async function resetCurrentLitter(): Promise<PuppyRecord[]> {
-  const puppies = await readAllPuppies();
-  const archivedAt = new Date().toISOString();
-  const freshLitter = createDefaultLitter();
-
-  const updated = puppies.map((puppy) =>
-    puppy.archivedAt
-      ? normalizePuppy(puppy)
-      : normalizePuppy(
-          {
-            ...puppy,
-            archivedAt,
-          },
-          puppy.litterId
-        )
-  );
-
-  const merged = [...updated, ...freshLitter];
-  await writePuppies(merged);
-  return freshLitter;
+export async function resetCurrentLitter(expected: Record<string, number>) {
+  return mutatePuppies(async (puppies, save) => {
+    const active = puppies.filter((puppy) => !puppy.archivedAt);
+    if (Object.keys(expected).length !== active.length) throw new PuppyConflictError("The active litter changed. Refresh and try again.");
+    for (const puppy of active) {
+      requireRevision(puppy, expected[puppy.id]);
+      if (puppy.invoiceOperation) throw new PuppyConflictError("Resolve pending invoices before resetting the litter.");
+      puppy.archivedAt = new Date().toISOString();
+    }
+    const freshPuppies = createDefaultLitter();
+    const result = { activeCount: active.length, archivedCount: puppies.length - active.length, freshPuppies };
+    puppies.push(...freshPuppies);
+    await save();
+    return result;
+  });
 }
 
 export function getRemainingBalance(puppy: PuppyRecord): number {

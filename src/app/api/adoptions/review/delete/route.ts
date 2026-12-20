@@ -1,14 +1,8 @@
 import { NextResponse } from "next/server";
 import fs from "fs/promises";
-import path from "path";
 import { requireAdminApi } from "@/lib/admin";
 
-const pendingPath = path.join(
-  process.cwd(),
-  "src",
-  "data",
-  "pendingReviews.json"
-);
+import { pendingReviewsPath, readPendingReviews } from "@/data/pendingReviews";
 
 export async function POST(request: Request) {
   try {
@@ -16,8 +10,7 @@ export async function POST(request: Request) {
     if (unauthorized) return unauthorized;
 
     const { index } = await request.json();
-    const pendingRaw = await fs.readFile(pendingPath, "utf-8");
-    const pending = JSON.parse(pendingRaw);
+      const pending = await readPendingReviews();
 
     if (!Number.isInteger(index) || index < 0 || index >= pending.length) {
       return NextResponse.json(
@@ -27,7 +20,7 @@ export async function POST(request: Request) {
     }
 
     pending.splice(index, 1);
-    await fs.writeFile(pendingPath, JSON.stringify(pending, null, 2));
+    await fs.writeFile(pendingReviewsPath(), JSON.stringify(pending, null, 2));
 
     return NextResponse.json({ ok: true });
   } catch (err) {

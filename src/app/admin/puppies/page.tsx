@@ -7,27 +7,40 @@ import { resolvePuppyImageSrc } from "@/lib/puppyImageSrc";
 type PuppyStatus = "available" | "reserved" | "adopted";
 type PuppySex = "male" | "female";
 
-interface PuppyAdminRecord {
-  id: string;
-  litterId?: string;
-  name: string;
-  image: string;
-  currentPrice: number | null;
-  depositAmount: number;
-  status: PuppyStatus;
-  sex?: PuppySex;
-  age: string;
-  color: string;
-  description: string;
-  archivedAt?: string;
-  payment?: {
-    depositPaidAmount?: number;
-    reservedByEmail?: string;
-    reservedByName?: string;
-    finalInvoiceUrl?: string;
-    finalInvoiceStatus?: string;
-    stripeCustomerId?: string;
-  };
+import type { PuppyRecord as PuppyAdminRecord } from "@/data/puppies";
+
+function canTransferDeposit(puppy: PuppyAdminRecord) {
+  const payment = puppy.payment;
+  return puppy.status === "reserved" && Boolean(payment?.depositSessionId && payment.depositPaidAmount && payment.stripeCustomerId) &&
+    !payment?.finalInvoiceId && !payment?.finalInvoiceStatus && !payment?.finalInvoiceUrl && !payment?.finalPaidAt &&
+    !puppy.invoiceOperation && !puppy.paymentConflicts?.length;
+}
+
+function canReceiveDeposit(puppy: PuppyAdminRecord, amount: number) {
+  const payment = puppy.payment;
+  return puppy.status === "available" && typeof puppy.currentPrice === "number" && puppy.currentPrice >= amount &&
+    !payment?.depositSessionId && !payment?.depositPaidAmount && !payment?.stripeCustomerId && !payment?.finalInvoiceId &&
+    !payment?.finalInvoiceStatus && !payment?.finalInvoiceUrl && !payment?.finalPaidAt && !payment?.reservedByEmail &&
+    !payment?.reservedByName && !puppy.invoiceOperation && !puppy.paymentConflicts?.length;
+}
+
+function DepositHistory({ puppy, puppies }: { puppy: PuppyAdminRecord; puppies: PuppyAdminRecord[] }) {
+  if (!puppy.depositTransfers?.length) return null;
+  return (
+    <details className="mt-4 text-sm text-gray-700">
+      <summary className="cursor-pointer font-medium">Deposit transfer history</summary>
+      <ul className="mt-2 space-y-2">
+        {puppy.depositTransfers.map((transfer) => (
+          <li key={transfer.id}>
+            ${transfer.amount.toLocaleString()} · {puppies.find((entry) => entry.id === transfer.sourceId)?.name || transfer.sourceId}
+            {" → "}{puppies.find((entry) => entry.id === transfer.destinationId)?.name || transfer.destinationId}
+            {" · "}{new Date(transfer.transferredAt).toLocaleString()}
+            <span className="block break-all text-xs text-stone-500">Stripe session {transfer.sessionId}</span>
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
 }
 
 interface PuppyFormState {
@@ -88,6 +101,11 @@ export default function AdminPuppiesPage() {
   const [archivingId, setArchivingId] = useState<string | null>(null);
   const [resettingId, setResettingId] = useState<string | null>(null);
   const [invoiceId, setInvoiceId] = useState<string | null>(null);
+  const [transferSourceId, setTransferSourceId] = useState<string | null>(null);
+  const [transferDestinationId, setTransferDestinationId] = useState("");
+  const [transferRequestId, setTransferRequestId] = useState("");
+  const [transferring, setTransferring] = useState(false);
+  const [success, setSuccess] = useState<string | null>(null);
   const [resettingLitter, setResettingLitter] = useState(false);
   const [createForm, setCreateForm] = useState<PuppyFormState>(EMPTY_FORM);
   const [createFileState, setCreateFileState] = useState(
@@ -216,6 +234,7 @@ export default function AdminPuppiesPage() {
         resetPayment ? "" : draft.reservedByName
       );
       formData.append("resetPayment", resetPayment ? "true" : "false");
+      formData.append("revision", String(puppy.revision ?? 0));
 
       const file = editFiles[puppy.id];
       if (file) {
@@ -234,6 +253,7 @@ export default function AdminPuppiesPage() {
 
       await fetchPuppies();
     } catch (err) {
+      await fetchPuppies();
       setError(err instanceof Error ? err.message : "Unable to save puppy.");
     } finally {
       setSavingId(null);
@@ -287,6 +307,8 @@ export default function AdminPuppiesPage() {
       setArchivingId(puppy.id);
       const response = await fetch(`/api/admin/puppies/${puppy.id}`, {
         method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ revision: puppy.revision ?? 0 }),
       });
       const payload = await response.json();
       if (!response.ok) {
@@ -309,6 +331,8 @@ export default function AdminPuppiesPage() {
       setArchivingId(puppy.id);
       const response = await fetch(`/api/admin/puppies/${puppy.id}/purge`, {
         method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ revision: puppy.revision ?? 0 }),
       });
       const payload = await response.json();
       if (!response.ok) {
@@ -342,6 +366,7 @@ export default function AdminPuppiesPage() {
       formData.append("reservedByEmail", "");
       formData.append("reservedByName", "");
       formData.append("resetPayment", "true");
+      formData.append("revision", String(puppy.revision ?? 0));
 
       const response = await fetch(`/api/admin/puppies/${puppy.id}`, {
         method: "PUT",
@@ -370,7 +395,7 @@ export default function AdminPuppiesPage() {
       const response = await fetch(`/api/admin/puppies/${puppy.id}/invoice`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: draft.reservedByEmail || "" }),
+        body: JSON.stringify({ email: draft.reservedByEmail || "", revision: puppy.revision ?? 0 }),
       });
 
       const payload = await response.json();
@@ -383,9 +408,38 @@ export default function AdminPuppiesPage() {
         window.open(payload.invoiceUrl, "_blank", "noopener,noreferrer");
       }
     } catch (err) {
+      await fetchPuppies();
       setError(err instanceof Error ? err.message : "Unable to send invoice.");
     } finally {
       setInvoiceId(null);
+    }
+  }
+
+  async function confirmDepositTransfer(source: PuppyAdminRecord, destination: PuppyAdminRecord) {
+    setError(null);
+    setSuccess(null);
+    setTransferring(true);
+    try {
+      const response = await fetch(`/api/admin/puppies/${source.id}/transfer-deposit`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: transferRequestId, destinationId: destination.id,
+          sourceRevision: source.revision ?? 0, destinationRevision: destination.revision ?? 0,
+          sessionId: source.payment?.depositSessionId }),
+      });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.error || "Unable to transfer deposit.");
+      setTransferSourceId(null);
+      setTransferDestinationId("");
+      await fetchPuppies();
+      setSuccess(`Deposit transferred from ${source.name} to ${destination.name}.`);
+    } catch (err) {
+      await fetchPuppies();
+      setTransferSourceId(null);
+      setTransferDestinationId("");
+      setError(err instanceof Error ? err.message : "Unable to transfer deposit.");
+    } finally {
+      setTransferring(false);
     }
   }
 
@@ -397,6 +451,8 @@ export default function AdminPuppiesPage() {
       setResettingLitter(true);
       const response = await fetch("/api/admin/puppies/reset", {
         method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ revisions: Object.fromEntries(activePuppies.map((puppy) => [puppy.id, puppy.revision ?? 0])) }),
       });
       const payload = await response.json();
       if (!response.ok) {
@@ -439,7 +495,7 @@ export default function AdminPuppiesPage() {
             <button
               type="button"
               onClick={resetLitter}
-              disabled={resettingLitter}
+              disabled={resettingLitter || transferring}
               className="rounded-full border cursor-pointer border-amber-500 px-5 py-3 text-sm font-medium text-amber-700 transition hover:bg-amber-50 disabled:cursor-not-allowed disabled:border-amber-200 disabled:text-amber-300"
             >
               {resettingLitter ? "Resetting Litter..." : "Reset Current Litter"}
@@ -484,8 +540,11 @@ export default function AdminPuppiesPage() {
           </div>
         </div>
 
+        {success ? (
+          <div role="status" className="mt-8 rounded-3xl border border-emerald-200 bg-emerald-50 px-5 py-4 text-emerald-800">{success}</div>
+        ) : null}
         {error ? (
-          <div className="mt-8 rounded-3xl border border-red-200 bg-red-50 px-5 py-4 text-red-700">
+          <div role="alert" className="mt-8 rounded-3xl border border-red-200 bg-red-50 px-5 py-4 text-red-700">
             {error}
           </div>
         ) : null}
@@ -682,6 +741,9 @@ export default function AdminPuppiesPage() {
             <div className="mt-6 grid gap-6">
               {activePuppies.map((puppy) => {
                 const draft = drafts[puppy.id] || toFormState(puppy);
+                const transferAmount = puppy.payment?.depositPaidAmount ?? 0;
+                const destinations = activePuppies.filter((candidate) => candidate.id !== puppy.id && canReceiveDeposit(candidate, transferAmount));
+                const selectedDestination = destinations.find((candidate) => candidate.id === transferDestinationId);
                 const finalInvoicePaid =
                   puppy.payment?.finalInvoiceStatus === "paid";
                 const remainingBalance = finalInvoicePaid
@@ -963,6 +1025,7 @@ export default function AdminPuppiesPage() {
                             type="button"
                             onClick={() => savePuppy(puppy)}
                             disabled={
+                              transferring ||
                               savingId === puppy.id ||
                               archivingId === puppy.id ||
                               resettingId === puppy.id
@@ -976,6 +1039,7 @@ export default function AdminPuppiesPage() {
                             onClick={() => resetPaymentState(puppy)}
                             disabled={
                               resettingId === puppy.id ||
+                              transferring ||
                               savingId === puppy.id ||
                               archivingId === puppy.id
                             }
@@ -985,15 +1049,28 @@ export default function AdminPuppiesPage() {
                               ? "Resetting..."
                               : "Reset Payment State"}
                           </button>
+                          {canTransferDeposit(puppy) && (
+                            <button type="button" disabled={transferring || invoiceId !== null || savingId !== null || resettingId !== null || archivingId !== null || resettingLitter}
+                              onClick={() => {
+                                setTransferSourceId(puppy.id);
+                                setTransferDestinationId("");
+                                setTransferRequestId(crypto.randomUUID());
+                                setSuccess(null);
+                              }}
+                              className="rounded-full border border-emerald-600 px-5 py-3 text-sm font-medium text-emerald-700 transition hover:bg-emerald-50 disabled:opacity-50">
+                              Transfer Deposit
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => sendInvoice(puppy)}
                             disabled={
+                              transferring ||
                               invoiceId === puppy.id ||
                               resettingId === puppy.id ||
                               savingId === puppy.id ||
                               finalInvoicePaid ||
-                              remainingBalance <= 0
+                              (!puppy.invoiceOperation && (remainingBalance <= 0 || Boolean(puppy.payment?.finalInvoiceId)))
                             }
                             className="rounded-full border border-emerald-600 px-5 py-3 text-sm font-medium text-emerald-700 transition hover:bg-emerald-50 disabled:cursor-not-allowed disabled:border-emerald-200 disabled:text-emerald-300"
                           >
@@ -1001,13 +1078,14 @@ export default function AdminPuppiesPage() {
                               ? "Creating Invoice..."
                               : finalInvoicePaid
                               ? "Invoice Paid"
-                              : "Send Remaining Balance Invoice"}
+                              : puppy.invoiceOperation ? "Resume Balance Invoice" : puppy.payment?.finalInvoiceId ? "Invoice Created" : "Send Remaining Balance Invoice"}
                           </button>
                           <button
                             type="button"
                             onClick={() => archivePuppy(puppy)}
                             disabled={
                               archivingId === puppy.id ||
+                              transferring ||
                               savingId === puppy.id ||
                               resettingId === puppy.id
                             }
@@ -1018,6 +1096,34 @@ export default function AdminPuppiesPage() {
                               : "Archive Puppy"}
                           </button>
                         </div>
+
+                        {transferSourceId === puppy.id && canTransferDeposit(puppy) && (
+                          <div className="mt-5 rounded-2xl border border-emerald-200 bg-emerald-50 p-5">
+                            <h3 className="text-lg font-semibold text-gray-900">Transfer {puppy.name}&apos;s deposit</h3>
+                            <p className="mt-2 text-sm text-gray-700">Buyer: {puppy.payment?.reservedByName || puppy.payment?.reservedByEmail || "Stripe customer"} · Paid ${transferAmount.toLocaleString()}</p>
+                            <label className="mt-4 block text-sm font-medium text-gray-800">
+                              Destination puppy
+                              <select value={transferDestinationId} disabled={transferring || destinations.length === 0}
+                                onChange={(event) => setTransferDestinationId(event.target.value)}
+                                className="mt-2 block w-full rounded-xl border border-stone-300 bg-white p-3">
+                                <option value="">Select an available puppy</option>
+                                {destinations.map((candidate) => <option key={candidate.id} value={candidate.id}>{candidate.name} — ${candidate.currentPrice?.toLocaleString()}</option>)}
+                              </select>
+                            </label>
+                            {destinations.length === 0 && <p className="mt-2 text-sm text-gray-700">No eligible available puppies.</p>}
+                            {selectedDestination && <p className="mt-3 text-sm text-gray-800">{puppy.name} will become available. {selectedDestination.name} will be reserved with a remaining balance of <strong>${((selectedDestination.currentPrice ?? 0) - transferAmount).toLocaleString()}</strong>.</p>}
+                            <div className="mt-4 flex flex-wrap gap-3">
+                              <button type="button" disabled={!selectedDestination || transferring} onClick={() => selectedDestination && confirmDepositTransfer(puppy, selectedDestination)}
+                                className="rounded-full bg-emerald-700 px-5 py-3 text-sm font-medium text-white disabled:opacity-50">{transferring ? "Transferring..." : "Confirm Transfer"}</button>
+                              <button type="button" disabled={transferring} onClick={() => { setTransferSourceId(null); setTransferDestinationId(""); }}
+                                className="rounded-full border border-stone-400 px-5 py-3 text-sm font-medium text-gray-800">Cancel</button>
+                            </div>
+                          </div>
+                        )}
+                        {puppy.paymentConflicts?.map((conflict) => (
+                          <p key={conflict.sessionId} role="alert" className="mt-3 rounded-xl bg-amber-50 p-3 text-sm text-amber-900">Paid deposit requires reconciliation in Stripe (${conflict.amount.toLocaleString()}). Session {conflict.sessionId}</p>
+                        ))}
+                        <DepositHistory puppy={puppy} puppies={puppies} />
 
                         {puppy.payment?.finalInvoiceUrl ? (
                           <div className="mt-4">
@@ -1083,10 +1189,17 @@ export default function AdminPuppiesPage() {
                     <p className="mt-3 text-sm uppercase tracking-[0.25em] text-stone-700">
                       {puppy.status}
                     </p>
+                    <DepositHistory puppy={puppy} puppies={puppies} />
+                    {puppy.paymentConflicts?.map((conflict) => (
+                      <p key={conflict.sessionId} role="alert" className="mt-3 break-all rounded-xl bg-amber-50 p-3 text-sm text-amber-900">Paid deposit requires reconciliation in Stripe (${conflict.amount.toLocaleString()}). Session {conflict.sessionId}</p>
+                    ))}
+                    {Boolean(puppy.depositTransfers?.length || puppy.paymentConflicts?.length || puppy.invoiceOperation || puppy.checkoutAttempts?.length) && (
+                      <p className="mt-3 text-sm text-stone-500">Payment history must be retained.</p>
+                    )}
                     <button
                       type="button"
                       onClick={() => purgeArchivedPuppy(puppy)}
-                      disabled={archivingId === puppy.id}
+                      disabled={transferring || archivingId === puppy.id || Boolean(puppy.depositTransfers?.length || puppy.paymentConflicts?.length || puppy.invoiceOperation || puppy.checkoutAttempts?.length)}
                       className="mt-4 rounded-full border border-rose-300 px-4 py-2 text-sm font-medium text-rose-700 transition hover:bg-rose-50 disabled:cursor-not-allowed disabled:border-rose-200 disabled:text-rose-300"
                     >
                       {archivingId === puppy.id

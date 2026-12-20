@@ -1,10 +1,13 @@
 import { NextResponse } from "next/server";
 import {
   archivePuppy,
+  PuppyConflictError,
   readPuppyById,
   updatePuppy,
 } from "@/data/puppies";
 import { requireAdminApi } from "@/lib/admin";
+import { getStripe } from "@/lib/stripe";
+import { verifyRefundedTransfer } from "@/lib/puppyPayments";
 import { storePuppyImage } from "@/lib/puppyImages";
 
 function getFormValue(formData: FormData, key: string): string {
@@ -26,6 +29,7 @@ export async function PUT(
     }
 
     const formData = await request.formData();
+    const revision = Number(formData.get("revision") ?? NaN);
     const imageFile = formData.get("image");
     const nextImage =
       imageFile instanceof File ? await storePuppyImage(imageFile) : existing.image;
@@ -59,19 +63,20 @@ export async function PUT(
         reservedByName: getFormValue(formData, "reservedByName"),
       },
       resetPayment: formData.get("resetPayment") === "true",
-    });
+    }, revision, (puppy) => verifyRefundedTransfer(getStripe(), puppy));
 
+    if (!updated) return NextResponse.json({ error: "Puppy not found." }, { status: 404 });
     return NextResponse.json(updated);
   } catch (err) {
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "Unable to save puppy." },
-      { status: 500 }
+      { status: err instanceof PuppyConflictError ? 409 : 500 }
     );
   }
 }
 
 export async function DELETE(
-  _request: Request,
+  request: Request,
   { params }: { params: Promise<{ id: string }> }
 ) {
   const unauthorized = await requireAdminApi();
@@ -83,6 +88,12 @@ export async function DELETE(
     return NextResponse.json({ error: "Puppy not found." }, { status: 404 });
   }
 
-  const archived = await archivePuppy(id);
-  return NextResponse.json(archived);
+  const body = await request.json().catch(() => null);
+  try {
+    const archived = await archivePuppy(id, body?.revision);
+    if (!archived) return NextResponse.json({ error: "Puppy not found." }, { status: 404 });
+    return NextResponse.json(archived);
+  } catch (error) {
+    return NextResponse.json({ error: error instanceof PuppyConflictError ? error.message : "Unable to archive puppy." }, { status: error instanceof PuppyConflictError ? 409 : 500 });
+  }
 }

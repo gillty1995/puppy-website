@@ -1,6 +1,6 @@
 import { unstable_noStore as noStore } from "next/cache";
 import PuppyCard from "./PuppyCard";
-import { readPuppies } from "@/data/puppies";
+import { publicPuppyStatus, readPuppies } from "@/data/puppies";
 import PuppyWaitlistCta from "@/components/PuppyWaitlistCta";
 
 export default async function PuppyGallery() {
@@ -26,7 +26,7 @@ export default async function PuppyGallery() {
                   name={p.name}
                   image={p.image}
                   price={p.currentPrice}
-                  status={p.status}
+                  status={publicPuppyStatus(p)}
                   sex={p.sex}
                 />
               </div>
@@ -41,7 +41,7 @@ export default async function PuppyGallery() {
             name={p.name}
             image={p.image}
             price={p.currentPrice}
-            status={p.status}
+            status={publicPuppyStatus(p)}
             sex={p.sex}
           />
         );

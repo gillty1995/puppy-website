@@ -41,6 +41,8 @@ rsync_args=(
   --exclude "backups/"
   --exclude "public/uploads/"
   --exclude "/src/data/*.json"
+  --exclude "/src/data/*.json.*.tmp"
+  --exclude "/.env*"
   --filter "protect /src/data/*.json"
 )
 
@@ -72,10 +74,19 @@ if [[ "${DEPLOY_DRY_RUN:-false}" == "true" ]]; then
   exit 0
 fi
 
+bash "$script_dir/verify-payment-cutover.sh" stopped
+
 echo "Protected data check passed. Deploying application files..."
 rsync "${rsync_args[@]}" ./ "$remote_target"
 
 npm run push-images
 
 ssh -i "$DEPLOY_KEY" "$DEPLOY_USER@$DEPLOY_HOST" \
-  "cd '$DEPLOY_PATH' && bash scripts/install-data-backup-cron.sh && npm install --production && (pm2 restart textilepoms || pm2 start 'npm start' --name textilepoms)"
+  "cd '$DEPLOY_PATH' && bash scripts/install-data-backup-cron.sh && npm install --production && pm2 restart textilepoms"
+
+# Keep traffic paused until the new serving process is verified and the operator
+# reviews Stripe events received during the maintenance window.
+bash "$script_dir/verify-payment-cutover.sh" online
+ssh -o BatchMode=yes -o ConnectTimeout=12 -i "$DEPLOY_KEY" "$DEPLOY_USER@$DEPLOY_HOST" \
+  "curl --fail --silent --show-error --retry 5 --retry-connrefused --retry-delay 2 --connect-timeout 5 --max-time 15 --output /dev/null http://127.0.0.1:3000/"
+echo "Application health check passed. Keep payment traffic paused until Stripe events and reservations are reconciled."

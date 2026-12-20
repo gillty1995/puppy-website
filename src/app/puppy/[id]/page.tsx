@@ -6,6 +6,7 @@ import {
   formatPuppyPrice,
   getRemainingBalance,
   readPuppyById,
+  publicPuppyStatus,
 } from "@/data/puppies";
 import { resolvePuppyImageSrc } from "@/lib/puppyImageSrc";
 import PuppyReserveButton from "@/components/PuppyReserveButton";
@@ -18,6 +19,8 @@ export default async function PuppyPage(props: {
   if (!puppy) {
     notFound();
   }
+
+  const status = publicPuppyStatus(puppy);
 
   return (
     <main className="min-h-screen bg-white px-6 md:px-20 py-16">
@@ -43,11 +46,11 @@ export default async function PuppyPage(props: {
           </h1>
           {puppy.status !== "adopted" ? (
             <p className="mt-4 text-2xl text-gray-700">
-              {formatPuppyPrice(puppy)}
+              {formatPuppyPrice({ status, currentPrice: puppy.currentPrice })}
             </p>
           ) : null}
           <p className="mt-2 text-sm uppercase tracking-[0.25em] text-emerald-700">
-            {puppy.status}
+            {status}
           </p>
           <div className="mt-6 space-y-2 text-lg text-gray-800">
             <p>
@@ -90,7 +93,7 @@ export default async function PuppyPage(props: {
               invoice.
             </p>
             <div className="mt-5">
-              <PuppyReserveButton puppy={puppy} />
+              <PuppyReserveButton puppy={{ id: puppy.id, status, depositAmount: puppy.depositAmount }} />
             </div>
           </div>
 
