@@ -8,16 +8,18 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
-    "sync-posts": "NODE_ENV=production node scripts/sync-posts.js",
+    "sync-posts": "npm run backup-live-data && node scripts/sync-posts.js && npm run sync-images",
     "export-comment-leads": "node scripts/export-comment-leads.js",
-    "sync-images": "rsync -avz -e \"ssh -i $DEPLOY_KEY\" $DEPLOY_USER@$DEPLOY_HOST:$DEPLOY_PATH/public/uploads/ ./public/uploads",
+    "sync-images": "bash scripts/sync-images.sh",
     "push-images": "rsync -avz -e \"ssh -i $DEPLOY_KEY\" ./public/uploads/ $DEPLOY_USER@$DEPLOY_HOST:$DEPLOY_PATH/public/uploads/",
-    "sync-all": "npm run sync-posts && npm run sync-images",
-    "sync-reviews": "node scripts/sync-reviews.js",
+    "sync-all": "npm run backup-live-data && node scripts/sync-posts.js && node scripts/sync-reviews.js && npm run sync-images",
+    "sync-reviews": "npm run backup-live-data && node scripts/sync-reviews.js",
     "backup-live-data": "bash scripts/backup-live-data-local.sh",
     "deploy": "bash scripts/deploy-flow.sh",
     "worker": "node ./src/workers/imageProcessor.js",
-    "enqueue-test": "node ./src/scripts/enqueue-test.js"
+    "enqueue-test": "node ./src/scripts/enqueue-test.js",
+    "test:puppy-payments": "node --test tests/puppy-payments.test.mjs",
+    "test:content-deploy": "node --test tests/content-deploy.test.mjs"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.574.0",

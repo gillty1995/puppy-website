@@ -1,19 +1,17 @@
 import { NextResponse } from "next/server";
-import { readAllPuppies, resetCurrentLitter } from "@/data/puppies";
+import { PuppyConflictError, resetCurrentLitter } from "@/data/puppies";
 import { requireAdminApi } from "@/lib/admin";
 
-export async function POST() {
+export async function POST(request: Request) {
   const unauthorized = await requireAdminApi();
   if (unauthorized) return unauthorized;
-
-  const before = await readAllPuppies();
-  const activeCount = before.filter((puppy) => !puppy.archivedAt).length;
-  const archivedCount = before.filter((puppy) => puppy.archivedAt).length;
-  const freshPuppies = await resetCurrentLitter();
-
-  return NextResponse.json({
-    activeCount,
-    archivedCount,
-    freshPuppies,
-  });
+  const body = await request.json().catch(() => null);
+  if (!body?.revisions || typeof body.revisions !== "object" || Array.isArray(body.revisions)) {
+    return NextResponse.json({ error: "Refresh the CRM before resetting the litter." }, { status: 400 });
+  }
+  try {
+    return NextResponse.json(await resetCurrentLitter(body.revisions));
+  } catch (error) {
+    return NextResponse.json({ error: error instanceof PuppyConflictError ? error.message : "Unable to reset the litter." }, { status: error instanceof PuppyConflictError ? 409 : 500 });
+  }
 }

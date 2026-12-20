@@ -1,9 +1,9 @@
 import { NextResponse } from "next/server";
-import { deletePuppyRecord, readPuppyByIdIncludingArchived } from "@/data/puppies";
+import { deletePuppyRecord, PuppyConflictError, readPuppyByIdIncludingArchived } from "@/data/puppies";
 import { requireAdminApi } from "@/lib/admin";
 
 export async function DELETE(
-  _request: Request,
+  request: Request,
   { params }: { params: Promise<{ id: string }> }
 ) {
   const unauthorized = await requireAdminApi();
@@ -22,7 +22,13 @@ export async function DELETE(
     );
   }
 
-  const deleted = await deletePuppyRecord(id);
+  const body = await request.json().catch(() => null);
+  let deleted: boolean;
+  try {
+    deleted = await deletePuppyRecord(id, body?.revision);
+  } catch (error) {
+    return NextResponse.json({ error: error instanceof PuppyConflictError ? error.message : "Unable to delete puppy." }, { status: error instanceof PuppyConflictError ? 409 : 500 });
+  }
   if (!deleted) {
     return NextResponse.json({ error: "Puppy not found." }, { status: 404 });
   }
